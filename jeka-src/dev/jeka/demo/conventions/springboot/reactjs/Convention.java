@@ -25,7 +25,7 @@ import java.nio.file.Path;
         
         To use this convention, just copy paste the following snippet in your *jeka.properties* file:
         ```properties
-        jeka.inject.classpath=dev.jeka:convention-examples:[version]
+        jeka.classpath=dev.jeka:convention-examples:[version]
         @convention=on
         ```
         Then, run a full build with `jeka build`.
