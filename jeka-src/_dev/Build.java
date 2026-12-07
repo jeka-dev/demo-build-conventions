@@ -5,22 +5,17 @@ import dev.jeka.core.tool.JkJekaVersionRanges;
 import dev.jeka.core.tool.JkPostInit;
 import dev.jeka.core.tool.KBean;
 import dev.jeka.core.tool.builtins.base.BaseKBean;
-import dev.jeka.core.tool.builtins.tooling.maven.MavenKBean;
 
+// Activated by '@build=on' in jeka.properties
 class Build extends KBean {
 
     @JkPostInit(required = true)
     private void postInit(BaseKBean baseKBean) {
 
-        // Plugin version compatibility
-        JkJekaVersionRanges.setCompatibilityRange(baseKBean.getManifest(),
+        // Plugin version compatibility: written in the manifest of the jar
+        baseKBean.manifestCustomizers.append(JkJekaVersionRanges.manifestCustomizer(
                 JkInfo.getJekaVersion(),
-                "https://raw.githubusercontent.com/jeka-dev/template-examples/master/breaking_versions.txt");
-    }
-
-    @JkPostInit
-    private void postInit(MavenKBean mavenKBean) {
-
+                "https://raw.githubusercontent.com/jeka-dev/demo-build-conventions/master/breaking_versions.txt"));
     }
 
 }
