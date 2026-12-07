@@ -35,15 +35,32 @@ function MessageVerbose {
   param([string]$msg)
 
   if (($VerbosePreference -eq "Continue") -and ($global:QuietFlag -ne $true)) {
-    [Console]::Error.WriteLine($msg)
+    [Console]::Error.WriteLine("Verbose: " + $msg)
   }
 
+}
+
+# Writes to stderr, as 'msg' does in the bash script, so callers collecting stderr get the message
+function Write-ErrorLine {
+  param([string]$msg)
+
+  $previousColor = $null
+  try {
+    $previousColor = [Console]::ForegroundColor
+    [Console]::ForegroundColor = 'Red'
+  } catch {
+    # No console attached: write without color
+  }
+  [Console]::Error.WriteLine($msg)
+  if ($null -ne $previousColor) {
+    [Console]::ForegroundColor = $previousColor
+  }
 }
 
 function Exit-Error {
   param([string]$msg)
 
-  Write-Host $msg -ForegroundColor Red
+  Write-ErrorLine $msg
   exit 1
 }
 
@@ -69,6 +86,8 @@ class BaseDirResolver {
   [string]$url
   [string]$cacheDir
   [bool]$updateFlag
+
+  static [string[]] $Protocols = @('https://', 'ssh://', 'git://', 'git@')
 
   BaseDirResolver([string]$url, [string]$cacheDir, [bool]$updateFlag) {
     $this.url = $url
@@ -96,24 +115,35 @@ class BaseDirResolver {
   }
 
   hidden [void] GitClone([string]$path) {
-    $branchArgs = $this.SubstringAfterHash()
-    if ($branchArgs -ne '') {
-      $branchArgs = "--branch " + $branchArgs
-    }
+    $branch = $this.SubstringAfterHash()
     $repoUrl = $this.SubstringBeforeHash()
     MessageInfo "Git clone $repoUrl"
-    $gitCmd = "git clone --quiet -c advice.detachedHead=false --depth 1 $branchArgs $repoUrl $path"
-    Invoke-Expression -Command $gitCmd
+
+    # Arguments as an array, not a command string: a path with spaces stays one argument
+    $gitArgs = @('clone', '--quiet', '-c', 'advice.detachedHead=false', '--depth', '1')
+    if (-not [string]::IsNullOrEmpty($branch)) {
+      $gitArgs += @('--branch', $branch)
+    }
+    $gitArgs += @($repoUrl, $path)
+
+    # Windows PowerShell 5.1 turns what a native command writes on stderr into errors, which stop the script as
+    # $ErrorActionPreference is 'Stop': a git warning would make the clone fail. The exit code of git tells it.
+    # Assigned here, the preference applies to this method only.
+    $ErrorActionPreference = 'Continue'
+    # Lines of stderr come as error records: an empty one would print as its exception type
+    & git @gitArgs 2>&1 | ForEach-Object {
+      if ($_ -is [System.Management.Automation.ErrorRecord]) { MessageInfo $_.Exception.Message } else { MessageInfo "$_" }
+    }
+    $exitCode = $LASTEXITCODE
+    if ($exitCode -ne 0) {
+      # Otherwise, the next run would take the partial clone as the cached one
+      Remove-Item -Path $path -Recurse -Force -ErrorAction SilentlyContinue
+      throw "Git clone of $repoUrl failed with exit code $exitCode."
+    }
   }
 
   hidden [bool] IsGitRemote() {
-    $gitUrlRegex = '(https?://*)|^(ssh://*)|^(git://*)|^(git@[^:]+:*)$'
-    $myUrl = $this.url
-    if ($myUrl -match $gitUrlRegex) {
-      return $true;
-    } else {
-      return $false;
-    }
+    return [BaseDirResolver]::IsGitRemote($this.url)
   }
 
   hidden [string] SubstringBeforeHash() {
@@ -125,14 +155,29 @@ class BaseDirResolver {
   }
 
   hidden [string] FolderName() {
-    $protocols = @('https://', 'ssh://', 'git://', 'git@')
-    $trimmedUrl = $this.url
-    foreach ($protocol in $protocols) {
-      $trimmedUrl = $trimmedUrl -replace [regex]::Escape($protocol), ''
-    }
+    $trimmedUrl = [BaseDirResolver]::ProtocolLess($this.url)
+
     # replace '/' by '_'
     $folderName = $trimmedUrl -replace '/', '_'
     return $folderName
+  }
+
+  static [string] ProtocolLess([string]$url) {
+    $trimmedUrl = $url
+    foreach ($protocol in [BaseDirResolver]::Protocols) {
+      $trimmedUrl = $trimmedUrl -replace [regex]::Escape($protocol), ''
+    }
+    return $trimmedUrl
+  }
+
+  static [bool] IsGitRemote([string]$remoteArg) {
+    $gitUrlRegex = '(https?://*)|^(ssh://*)|^(git://*)|^(git@[^:]+:*)$'
+    $myUrl = $remoteArg
+    if ($myUrl -match $gitUrlRegex) {
+      return $true;
+    } else {
+      return $false;
+    }
   }
 
 }
@@ -200,15 +245,27 @@ class CmdLineArgs {
   }
 
   [bool] IsQuietFlagPresent() {
-    $remoteArgs= @("-q", "--quiet")
-    $remoteIndex= $this.GetIndexOfFirstOf($remoteArgs)
-    return ($remoteIndex -ne -1)
+    return $this.IsFlagBeforeProgram(@("-q", "--quiet"))
   }
 
   [bool] IsVerboseFlagPresent() {
-    $remoteArgs= @("-v", "--verbose", "--debug")
-    $remoteIndex= $this.GetIndexOfFirstOf($remoteArgs)
-    return ($remoteIndex -ne -1)
+    return $this.IsFlagBeforeProgram(@("-v", "--verbose", "--debug"))
+  }
+
+  # Arguments after '-p' belong to the program
+  [bool] IsFlagBeforeProgram([array]$flags) {
+    $flagIndex = -1
+    foreach ($flag in $flags) {
+      $index = $this.args.IndexOf($flag)
+      if (($index -ne -1) -and (($flagIndex -eq -1) -or ($index -lt $flagIndex))) {
+        $flagIndex = $index
+      }
+    }
+    if ($flagIndex -eq -1) {
+      return $false
+    }
+    $programIndex = $this.GetProgramArgIndex()
+    return ($programIndex -eq -1) -or ($flagIndex -lt $programIndex)
   }
 
   [bool] IsProgramFlagPresent() {
@@ -217,9 +274,7 @@ class CmdLineArgs {
   }
 
   [bool] IsCleanFlagPresent() {
-    $remoteArgs= @("-c", "--clean")
-    $remoteIndex= $this.GetIndexOfFirstOf($remoteArgs)
-    return ($remoteIndex -ne -1)
+    return $this.IsFlagBeforeProgram(@("-c", "--clean"))
   }
 
   [array] FilterOutSysProp() {
@@ -269,6 +324,11 @@ class Props {
     if ($envValue) {
       return $envValue
     }
+    $envVarName = [Props]::ToEnvironmentVariable($propName)
+    $envValue = [Environment]::GetEnvironmentVariable($envVarName)
+    if ($envValue) {
+      return $envValue
+    }
 
     $jekaPropertyFilePath = $this.baseDir + '\jeka.properties'
     $value = [Props]::GetValueFromFile($jekaPropertyFilePath, $propName)
@@ -313,10 +373,38 @@ class Props {
     return [CmdLineArgs]::new($result)
   }
 
+  # Splits a line in words, as the JeKa engine does (JkUtilsString.parseCommandline): spaces separate words,
+  # unless they are in single or double quotes, which are removed. Nothing else is interpreted.
   static [array] ParseCommandLine([string]$cmdLine) {
-    $pattern = '(""[^""]*""|[^ ]*)'
-    $regex = New-Object Text.RegularExpressions.Regex $pattern
-    return $regex.Matches($cmdLine) | ForEach-Object { $_.Value.Trim('"') } | Where-Object { $_ -ne "" }
+    $words = New-Object System.Collections.Generic.List[string]
+    $word = New-Object System.Text.StringBuilder
+    $quote = [char]0
+    $hasWord = $false
+    foreach ($c in $cmdLine.ToCharArray()) {
+      if ($quote -ne [char]0) {
+        if ($c -eq $quote) {
+          $quote = [char]0
+        } else {
+          [void]$word.Append($c)
+        }
+      } elseif ($c -eq [char]"'" -or $c -eq [char]'"') {
+        $quote = $c
+        $hasWord = $true
+      } elseif ($c -eq [char]' ') {
+        if ($hasWord) {
+          $words.Add($word.ToString())
+          [void]$word.Clear()
+          $hasWord = $false
+        }
+      } else {
+        [void]$word.Append($c)
+        $hasWord = $true
+      }
+    }
+    if ($hasWord) {
+      $words.Add($word.ToString())
+    }
+    return $words.ToArray()
   }
 
   static [string] GetValueFromFile([string]$filePath, [string]$propertyName) {
@@ -334,15 +422,44 @@ class Props {
     return $null
   }
 
+  static [string] ToEnvironmentVariable([string]$propertyName) {
+    return $propertyName.ToUpper().Replace(".", "_").Replace("-", "_")
+  }
+
+  static addOrAppendProperty([string]$file, [string]$propName, [string]$value) {
+    $lines = Get-Content $file
+    $updated = $false
+
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+      if ($lines[$i] -match "^\s*${propName}\s*=") {
+        $parts = $lines[$i] -split '=', 2
+        $currentValue = $parts[1].Trim()
+        if (-not ($currentValue -match "(^|\s)$([regex]::Escape($value))($|\s)")) {
+          $newValue = "$currentValue $value".Trim()
+          $lines[$i] = "$propName=$newValue"
+        }
+        $updated = $true
+        break
+      }
+    }
+    if (-not $updated) {
+      $lines += "$propName=$value"
+    }
+    Set-Content -Path $file -Value $lines
+  }
+
 }
 
 class Jdks {
   [Props]$Props
   [string]$CacheDir
+  [bool]$forProg
+  [string]$cachedJavaVersion
 
   Jdks([Props]$props, [string]$cacheDir) {
     $this.Props = $props
     $this.CacheDir = $cacheDir
+    $this.forProg = $false
   }
 
   [string] GetJavaCmd() {
@@ -351,12 +468,83 @@ class Jdks {
     return $javaExe
   }
 
+  SetForProg([bool]$forProg) {
+    $this.forProg = $forProg
+  }
+
+  [string] getDeclaredJavaVersion() {
+      if (![string]::IsNullOrEmpty($this.cachedJavaVersion)) {
+          return $this.cachedJavaVersion
+      }
+      $this.cachedJavaVersion = ($this.Props.GetValueOrDefault("jeka.java.version", "21"));
+      if ($this.cachedJavaVersion.StartsWith(".")) {
+          Exit-Error "Invalid jeka.java.version: cannot be '.'. Please, change it in jeka.properties file."
+      }
+      if ($this.cachedJavaVersion -notmatch '^[0-9]') {
+          Exit-Error "Error: jeka.java.version='$($this.cachedJavaVersion)' must start with a digit. Please check your jeka.properties file."
+      }
+      return $this.cachedJavaVersion
+  }
+
   hidden Install([string]$distrib, [string]$version, [string]$targetDir) {
     MessageInfo "Downloading JDK $distrib $version. It may take a while..."
-    $jdkurl="https://api.foojay.io/disco/v3.0/directuris?distro=$distrib&javafx_bundled=false&libc_type=c_std_lib&archive_type=zip&operating_system=windows&package_type=jdk&version=$version&architecture=x64&latest=available"
-    MessageVerbose "Downloading from $jdkUrl"
+    $query="distro=$distrib&javafx_bundled=false&libc_type=c_std_lib&archive_type=zip&operating_system=windows&package_type=jdk&version=$version&architecture=x64&latest=available"
+    $jdkurl="https://api.foojay.io/disco/v3.0/directuris?$query"
+
+    # The JDK is verified against the checksum foojay publishes for it, if any
+    $package = $this.FindPackage($query)
+    if ($null -ne $package) {
+      $jdkurl = $package.url
+    } else {
+      MessageInfo "No checksum available for this JDK: it is downloaded without verification."
+    }
+    MessageVerbose "Downloading from $jdkurl"
     $zipExtractor = [ZipExtractor]::new($jdkurl, $targetDir)
+    if ($null -ne $package) {
+      $zipExtractor.checksum = $package.checksum
+      $zipExtractor.checksumAlgo = $package.algo
+    }
     $zipExtractor.ExtractRootContent()
+  }
+
+  # Asks foojay for the JDK package matching the query: its download url and the checksum foojay publishes for it.
+  # The checksum comes from foojay, when the JDK itself is served by the site of its vendor.
+  # Returns $null if the package or its checksum is unknown.
+  # Keep in sync with 'find_jdk_package' of the jeka bash script
+  hidden [hashtable] FindPackage([string]$query) {
+    $webClient = New-Object System.Net.WebClient
+    try {
+      $packages = $webClient.DownloadString("https://api.foojay.io/disco/v3.0/packages?$query") | ConvertFrom-Json
+      $id = [string]$packages.result[0].id
+      if ($id -notmatch '^[0-9a-f]+$') {
+        return $null
+      }
+      $info = ($webClient.DownloadString("https://api.foojay.io/disco/v3.0/ids/$id") | ConvertFrom-Json).result[0]
+      $uri = [string]$info.direct_download_uri
+      $checksum = ([string]$info.checksum).ToLowerInvariant()
+      $algo = ([string]$info.checksum_type).ToLowerInvariant()
+      if ($uri -notmatch '^https://\S+$') {
+        return $null
+      }
+
+      # Some vendors (graalvm, oracle) publish the checksum in a file next to the JDK: foojay gives its url only.
+      # It is taken only from the host serving the JDK.
+      $checksumUri = [string]$info.checksum_uri
+      if ([String]::IsNullOrEmpty($checksum) -and ($checksumUri -match '^https://\S+$') -and
+          (([Uri]$checksumUri).Authority -eq ([Uri]$uri).Authority)) {
+        $content = [string]$webClient.DownloadString($checksumUri)
+        $checksum = ($content.Trim() -split '\s+', 2)[0].ToLowerInvariant()
+      }
+      if ((($algo -eq 'sha256') -and ($checksum -match '^[0-9a-f]{64}$')) -or
+          (($algo -eq 'sha1') -and ($checksum -match '^[0-9a-f]{40}$'))) {
+        return @{ url = $uri; checksum = $checksum; algo = $algo }
+      }
+    } catch {
+      MessageVerbose "Cannot get the JDK checksum from foojay: $($_.Exception.Message)"
+    } finally {
+      $webClient.Dispose()
+    }
+    return $null
   }
 
   hidden [string] CachedJdkDir([string]$version, [string]$distrib) {
@@ -364,15 +552,35 @@ class Jdks {
   }
 
   hidden [string] JavaExe([string]$javaHome) {
-    return $javaHome + "\bin\java.exe"
+    $exePath = $javaHome + "\bin\java.exe"
+    if ([System.IO.File]::Exists($exePath)) {
+      return $exePath
+    }
+    return $javaHome + "\jre\bin\java.exe"
   }
 
   hidden [string] JavaHome() {
-    if ($null -ne $Env:JEKA_JAVA_HOME) {
-      return $Env:JEKA_JAVA_HOME
+    $explicitPath = ($this.Props.GetValue("jeka.jdk.home"))
+    if (![string]::IsNullOrEmpty($explicitPath)) {
+      return $explicitPath
     }
-    $version = ($this.Props.GetValueOrDefault("jeka.java.version", "21"))
+    $version = ($this.getDeclaredJavaVersion())
+    if ($this.forProg) {
+      $version = ($this.Props.GetValueOrDefault("@project.javaVersion", $version))
+    }
+
     $distib = ($this.Props.GetValueOrDefault("jeka.java.distrib", "temurin"))
+
+    # The jeka.jdk.xx=path has been explicitly specified in properties
+    $explicitPath = ($this.Props.GetValue("jeka.jdk." + $version))
+    if (![string]::IsNullOrEmpty($explicitPath)) {
+      $javaExeFile = $this.JavaExe($explicitPath)
+      if (! [System.IO.File]::Exists($javaExeFile)) {
+        Exit-Error "Path for JDK $version does not contain java exe file: $javaExeFile"
+      }
+      return $explicitPath
+    }
+
     $cachedJdkDir =  $this.CachedJdkDir($version, $distib)
     $javaExeFile = $this.JavaExe($cachedJdkDir)
     if (! [System.IO.File]::Exists($javaExeFile)) {
@@ -380,6 +588,7 @@ class Jdks {
     }
     return $cachedJdkDir
   }
+
 
 }
 
@@ -404,10 +613,10 @@ class JekaDistrib {
       $dir = $PSScriptRoot
       $jarFile = $dir + "\dev.jeka.jeka-core.jar"
       if (! [System.IO.File]::Exists($jarFile)) {
-        Write-Host "No Jeka jar file found at $jarFile" -ForegroundColor Red
-        Write-Host "This is due that neither jeka.distrib.location nor jeka.version are specified in properties, " -ForegroundColor Red
-        Write-Host "and you are probably invoking local 'jeka.ps1'" -ForegroundColor Red
-        Write-Host "Specify one the mentionned above properties or invoke 'jeka' if JeKa is installed on host machine." -ForegroundColor Red
+        Write-ErrorLine "No Jeka jar file found at $jarFile"
+        Write-ErrorLine "This is due that neither jeka.distrib.location nor jeka.version are specified in properties, "
+        Write-ErrorLine "and you are probably invoking local 'jeka.ps1'"
+        Write-ErrorLine "Specify one the mentionned above properties or invoke 'jeka' if JeKa is installed on host machine."
         exit 1
       }
       return $dir
@@ -418,9 +627,44 @@ class JekaDistrib {
       return "$distDir\bin"
     }
 
-    $distRepo = $this.props.GetValueOrDefault("jeka.distrib.repo", "https://repo.maven.apache.org/maven2")
+    $distRepo = $this.props.GetValueOrDefault("jeka.repos.download", "https://repo.maven.apache.org/maven2")
+    $distRepo = $distRepo.Split(',')[0].Trim()
+
+    # A repository specific to the JeKa distribution prevails
+    $specificDistRepo = $this.props.GetValue("jeka.distrib.repo")
+    if (![String]::IsNullOrWhiteSpace($specificDistRepo)) {
+      $distRepo = $specificDistRepo.Trim()
+    }
     $url = "$distRepo/dev/jeka/jeka-core/$jekaVersion/jeka-core-$jekaVersion-distrib.zip"
     $zipExtractor = [ZipExtractor]::new($url, $distDir)
+
+    # When set, the distribution is used only if it has this checksum
+    $distSha256 = $this.props.GetValue("jeka.distrib.sha256")
+    if (![String]::IsNullOrWhiteSpace($distSha256)) {
+      $distSha256 = $distSha256.Trim()
+      if ($distSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+        Exit-Error "Invalid jeka.distrib.sha256 '$distSha256': 64 hexadecimal characters expected."
+      }
+      $zipExtractor.checksum = $distSha256
+      $zipExtractor.checksumAlgo = 'sha256'
+    }
+
+    # Manage authorization
+    $repoAuthHeader = $this.props.GetValue("jeka.repos.download.headers.Authorization")
+    if (![String]::IsNullOrWhiteSpace($repoAuthHeader)) {
+      $zipExtractor.authorisationHeader = $repoAuthHeader
+    }
+    else {
+      $repoUsername = $this.props.GetValue("jeka.repos.download.username")
+      $repoPwd = $this.props.GetValue("jeka.repos.download.password")
+      if (![string]::IsNullOrWhiteSpace($repoUsername) -or ![string]::IsNullOrWhiteSpace($repoPwd)) {
+        $credentials = $repoUsername + ":" + $repoPwd
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($credentials)
+        $encodedCredential = [Convert]::ToBase64String($bytes)
+        $zipExtractor.authorisationHeader  = "Basic " + $encodedCredential
+      }
+    }
+
     $zipExtractor.Extract()
     return "$distDir\bin"
   }
@@ -428,62 +672,239 @@ class JekaDistrib {
   [string] GetJar() {
     return $this.GetBinDir() + "\dev.jeka.jeka-core.jar"
   }
-
 }
 
 class ZipExtractor {
   [string]$url
   [string]$dir
+  [string]$authorisationHeader
+
+  # Optional checksum the downloaded file must have, in hexadecimal. Nothing is extracted if it differs.
+  [string]$checksum
+
+  # 'sha256' (default) or 'sha1'
+  [string]$checksumAlgo
 
   ZipExtractor([string]$url, [string]$dir) {
     $this.url = $url
     $this.dir = $dir
   }
 
+  # The content is extracted in a temporary directory, moved into place once complete:
+  # an interrupted extraction leaves no partial directory.
   ExtractRootContent() {
     $zipFile = $this.Download()
-    $tempDir = [System.IO.Path]::GetTempFileName()
-    Remove-Item -Path $tempDir
-    Expand-Archive -Path $zipFile -DestinationPath $tempDir -Force
-    $subDirs = Get-ChildItem -Path $tempDir -Directory
-    $root = "$tempDir\$($subDirs[0])"
-    MessageVerbose "Copying downloaded JDK $root to $($this.dir)"
-    if (-not (Test-Path -Path $this.dir)) {
-      New-Item -ItemType Directory -Path $this.dir
-    }
-    Move-Item -Path "$root\*" -Destination $this.dir -Force
+    $partDir = $this.PartDir()
+    Expand-Archive -Path $zipFile -DestinationPath $partDir -Force
     Remove-Item -Path $zipFile
-    Remove-Item -Path $tempDir -Recurse
+    $subDirs = Get-ChildItem -Path $partDir -Directory
+    $root = "$partDir\$($subDirs[0])"
+    MessageVerbose "Moving downloaded JDK $root to $($this.dir)"
+    $this.MoveIntoPlace($root)
+    Remove-Item -Path $partDir -Recurse -Force
   }
 
   Extract() {
     $zipFile = $this.Download()
-    Expand-Archive -Path $zipFile -DestinationPath $this.dir -Force
+    $partDir = $this.PartDir()
+    Expand-Archive -Path $zipFile -DestinationPath $partDir -Force
     Remove-Item -Path $zipFile
+    $this.MoveIntoPlace($partDir)
+  }
+
+  hidden [string] PartDir() {
+    $partDir = "$($this.dir).part-$([System.Diagnostics.Process]::GetCurrentProcess().Id)"
+    if (Test-Path -LiteralPath $partDir) {
+      Remove-Item -LiteralPath $partDir -Recurse -Force
+    }
+    return $partDir
+  }
+
+  hidden MoveIntoPlace([string]$source) {
+    if (Test-Path -LiteralPath $this.dir) {
+      Remove-Item -LiteralPath $this.dir -Recurse -Force
+    }
+    $parent = Split-Path -Parent $this.dir
+    if (-not (Test-Path -LiteralPath $parent)) {
+      New-Item -ItemType Directory -Path $parent | Out-Null
+    }
+    Move-Item -LiteralPath $source -Destination $this.dir
   }
 
   hidden [string] Download() {
     $downloadFile = [System.IO.Path]::GetTempFileName() + ".zip"
     $webClient = New-Object System.Net.WebClient
-    try {
+    if (![String]::IsNullOrWhiteSpace($this.authorisationHeader)) {
+      $webClient.Headers.Add("Authorization", $this.authorisationHeader)
+    }
+    # Retries HTTP 408, 429 and 5xx as the jeka script does: waits 1 s, then twice as long at each retry, 6 times
+    $delay = 1
+    for ($retry = 0; ; $retry++) {
+      try {
         $webClient.DownloadFile($this.url, $downloadFile)
-    } catch {
-      $msg = "Error while downloading : " + $this.url
-      Write-Error $msg
-      Exit-Error "$($_.Exception.Message)"
+        break
+      } catch [System.Net.WebException] {
+        $webEx = $_.Exception
+        $status = 0
+        if ($webEx.Response -ne $null) {
+          $status = [int]$webEx.Response.StatusCode
+        }
+        if (($retry -lt 6) -and (($status -eq 408) -or ($status -eq 429) -or (($status -ge 500) -and ($status -le 599)))) {
+          MessageVerbose "HTTP $status, retry in $delay s"
+          Start-Sleep -Seconds $delay
+          $delay = $delay * 2
+          continue
+        }
+        $msg = "Error while downloading : " + $this.url
+        Write-Host $msg
+        Exit-Error $webEx.Message
+      }
     }
     $webClient.Dispose()
+    if (![String]::IsNullOrWhiteSpace($this.checksum)) {
+      $algo = 'SHA256'
+      if ($this.checksumAlgo -eq 'sha1') {
+        $algo = 'SHA1'
+      }
+      $expected = $this.checksum.Trim().ToLowerInvariant()
+      $actual = (Get-FileHash -LiteralPath $downloadFile -Algorithm $algo).Hash.ToLowerInvariant()
+      if ($actual -ne $expected) {
+        Remove-Item -LiteralPath $downloadFile
+        Write-ErrorLine "Checksum mismatch for $($this.url)"
+        Write-ErrorLine "  expected ${algo}: $expected"
+        Write-ErrorLine "  actual   ${algo}: $actual"
+        Exit-Error "The file is not the expected one: it has been discarded."
+      }
+      MessageVerbose "$algo checksum verified for $($this.url)"
+    }
     return $downloadFile
+  }
+}
+
+# Keep in sync with SecurityChecker.java
+class TrustedUrl {
+
+  # Returns the git url as [host]/[path], without protocol, user info and tag.
+  static [string] Normalize([string]$gitUrl) {
+    $u = ($gitUrl.Trim() -split '#', 2)[0]
+    $protocolIndex = $u.IndexOf('://')
+    $scpLike = $protocolIndex -lt 0
+    if (-not $scpLike) {
+      $u = $u.Substring($protocolIndex + 3)
+    }
+    $slashIndex = $u.IndexOf('/')
+    $authority = $u
+    $path = ''
+    if ($slashIndex -ge 0) {
+      $authority = $u.Substring(0, $slashIndex)
+      $path = $u.Substring($slashIndex)
+    }
+
+    # In the 'user@host:path' notation, Git takes the host before the first ':'. What follows is the path,
+    # even if it contains a '@': 'git@evil.com:x@github.com/owner/repo' is located on evil.com.
+    $hostPart = $authority
+    $afterHost = ''
+    $scpColonIndex = -1
+    if ($scpLike) {
+      $scpColonIndex = $authority.IndexOf(':')
+    }
+    if ($scpColonIndex -ge 0) {
+      $hostPart = $authority.Substring(0, $scpColonIndex)
+      $afterHost = $authority.Substring($scpColonIndex)
+    }
+
+    # The user info is removed only when unambiguous. Otherwise, the '@' is kept and the url is not trusted.
+    $atIndex = $hostPart.IndexOf('@')
+    if (($atIndex -ge 0) -and ($atIndex -eq $hostPart.LastIndexOf('@'))) {
+      $hostPart = $hostPart.Substring($atIndex + 1)
+    }
+    $authority = $hostPart + $afterHost
+
+    # 'host:owner/repo' notation. The owner must be kept. A port number is part of the host.
+    $colonIndex = $authority.IndexOf(':')
+    if (($colonIndex -ge 0) -and ($authority.Substring($colonIndex + 1) -notmatch '^[0-9]+$')) {
+      $path = '/' + $authority.Substring($colonIndex + 1) + $path
+      if ($path.StartsWith('//')) {
+        $path = $path.Substring(1)
+      }
+      $authority = $authority.Substring(0, $colonIndex)
+    }
+    return $authority.ToLowerInvariant() + $path
+  }
+
+  # Matches on whole path segments
+  static [bool] IsTrustedBy([string]$gitUrl, [string]$trustedEntry) {
+    $u = [TrustedUrl]::Normalize($gitUrl).TrimEnd('/')
+    $entry = [TrustedUrl]::Normalize($trustedEntry).TrimEnd('/')
+    if ($entry -eq '') {
+      return $false
+    }
+    # Such urls can be resolved by Git to another location than the one they start with
+    if ($u.Contains('%') -or $u.Contains('\') -or $u.Contains('//') -or $u.Contains('@') -or ($u -match '[\s\p{Cc}]')) {
+      return $false
+    }
+    if ("/$u/".Contains('/../') -or "/$u/".Contains('/./')) {
+      return $false
+    }
+    if (($u -replace '\.git$', '') -ceq ($entry -replace '\.git$', '')) {
+      return $true
+    }
+    return (-not $entry.EndsWith('.git')) -and $u.StartsWith("$entry/", [System.StringComparison]::Ordinal)
+  }
+
+  # Exits if the url is not trusted
+  static [void] Check([string]$gitUrl, [string]$globalPropFile) {
+    $isGit = [BaseDirResolver]::IsGitRemote($gitUrl)
+    if ( -not $isGit) {
+      return
+    }
+    $domain = [TrustedUrl]::Normalize($gitUrl)
+    if ([TrustedUrl]::IsTrustedBy($gitUrl, "github.com/jeka-dev/")) {
+      return
+    }
+    $propName = "jeka.app.url.trusted"
+    $trustedUrlProp = [Props]::GetValueFromFile($globalPropFile, $propName);
+    $trustedEnVar = $env:JEKA_APP_URL_TRUSTED
+    if ( -not [string]::IsNullOrEmpty($trustedEnVar)) {
+      $trustedUrlProp = $trustedEnVar
+    }
+    $trustedUrls = $trustedUrlProp.Trim() -split '\s+'
+    $found = $false
+    foreach ($prefix in $trustedUrls) {
+      if ([string]::IsNullOrWhiteSpace($prefix)) {
+        continue
+      }
+      if ([TrustedUrl]::IsTrustedBy($gitUrl, $prefix)) {
+        $found = $true
+        break
+      }
+    }
+    if ($found) {   # the url is part of the trusted domains
+      return
+    }
+    Write-Host
+    $response = Read-Host "Domain '$domain' is not trusted. Add to trusted? [N/y]"
+
+    if ($response -match '^[Yy]') {
+      [Props]::addOrAppendProperty($globalPropFile, $propName, $domain)
+    } else {
+      Write-Host "Execution aborted: '$domain' is not trusted."
+      exit 1
+    }
   }
 }
 
 class ProgramExecutor {
   [string]$folder
-  [array]$cmdLineArgs
+  [array]$cmdLineArgs   # only args passed after -p
+  [string]$url          # to check if url is trusted
+  [string]$globalPropFile
 
-  ProgramExecutor([string]$folder, [array]$cmdLineArgs) {
+  ProgramExecutor([string]$folder, [array]$cmdLineArgs, [string]$url, [string]$globalPropFile) {
     $this.folder = $folder
     $this.cmdLineArgs = $cmdLineArgs
+    $this.url = $url
+    $this.globalPropFile = $globalPropFile
   }
 
   Exec([string]$javaCmd, [string]$progFile) {
@@ -507,12 +928,36 @@ class ProgramExecutor {
   }
 
   hidden [string] findFile([string]$extension) {
-    $files = Get-ChildItem -Path $this.folder -Filter "*$extension"
+    # Sources and javadoc jars, created when publishing, are not runnable, nor are the jars left
+    # by maven-shade-plugin (original-*.jar) and Spring Boot Gradle plugin (*-plain.jar)
+    $files = Get-ChildItem -Path $this.folder -Filter "*$extension" |
+        Where-Object { $_.Name -notlike "*-sources.jar" -and $_.Name -notlike "*-javadoc.jar" `
+            -and $_.Name -notlike "*-plain.jar" -and $_.Name -notlike "original-*.jar" }
     if ($files) {
       $firstFile = $files | Select-Object -First 1
       return $firstFile.FullName
     }
     return $null
+  }
+}
+
+# A jar left by 'project: pack' may have no Main-Class
+function IsRunnableJar([string]$jarFile) {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zip = [System.IO.Compression.ZipFile]::OpenRead($jarFile)
+  try {
+    $entry = $zip.GetEntry("META-INF/MANIFEST.MF")
+    if ($null -eq $entry) {
+      return $false
+    }
+    $reader = New-Object System.IO.StreamReader($entry.Open())
+    try {
+      return $reader.ReadToEnd() -match '(?im)^Main-Class:'
+    } finally {
+      $reader.Dispose()
+    }
+  } finally {
+    $zip.Dispose()
   }
 }
 
@@ -534,10 +979,23 @@ function ExecJekaEngine {
   & "$javaCmd" $jekaOpts "$baseDirProp" -cp "$classpath" "dev.jeka.core.tool.Main" $cmdLineArgs
 }
 
+function ReadJvmOptions{
+  param(
+      [string]$progDir
+  )
+  $filePath = $progDir + "\run.jvmoptions"
+  if (Test-Path $FilePath -PathType Leaf) {
+    return Get-Content -Path $FilePath
+  } else {
+    return @()
+  }
+}
+
 function ExecProg {
   param(
     [string]$javaCmd,
     [string]$progFile,
+    [string]$progDir,
     [array]$cmdLineArgs
   )
 
@@ -549,8 +1007,10 @@ function ExecProg {
     $cmdLineArgs = [CmdLineArgs]::new($cmdLineArgs)
     $sypPropArgs = $cmdLineArgs.FilterInSysProp()
     $sanitizedProgArgs = $cmdLineArgs.FilterOutSysProp()
+    [array]$jvmOptions = ReadJvmOptions -progDir $progDir
     Write-Verbose "Run Java program $progFile with args $argLine"
-    & "$javaCmd" -jar "$sypPropArgs" "$progFile" $sanitizedProgArgs
+
+    & "$javaCmd" $jvmOptions -jar "$sypPropArgs" "$progFile" $sanitizedProgArgs
   }
 }
 
@@ -572,15 +1032,21 @@ function Main {
   }
   $rawProps = [Props]::new($rawCmdLineArgs, $PWD.Path, $globalPropFile)
   $cmdLineArgs = $rawProps.InterpolatedCmdLine()
-  if (($cmdLineArgs.IsCleanFlagPresent()) -and (Test-Path .\jeka-output)) {
-    Remove-Item .\jeka-output -Recurse -Force -ErrorAction SilentlyContinue
-  }
 
   # Resolve basedir and interpolate cmdLine according props declared in base dir
   $remoteArg = $cmdLineArgs.GetRemoteBaseDirArg()
   $updateArg = $cmdLineArgs.IsUpdateFlagPresent()
   $baseDirResolver = [BaseDirResolver]::new($remoteArg, $cacheDir, $updateArg)
+
+  # Must be done before cloning, and whatever is executed : jeka-src code from the repo may run even without '-p' option
+  [TrustedUrl]::Check($remoteArg, $globalPropFile)
   $baseDir = $baseDirResolver.GetPath()
+
+  # The base dir may differ from the working dir, as with '-r'
+  $jekaOutputDir = Join-Path $baseDir "jeka-output"
+  if (($cmdLineArgs.IsCleanFlagPresent()) -and (Test-Path $jekaOutputDir)) {
+    Remove-Item $jekaOutputDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
   $props = [Props]::new($cmdLineArgs, $baseDir, $globalPropFile)
   $cmdLineArgs = $props.InterpolatedCmdLine()
   $joinedArgs = $cmdLineArgs.args -join " "
@@ -597,10 +1063,16 @@ function Main {
   if ($cmdLineArgs.IsProgramFlagPresent()) {
     $progArgs = $cmdLineArgs.GetProgramArgs()  # arguments metionned after '-p'
     $progDir = $baseDir + "\jeka-output"
-    $prog = [ProgramExecutor]::new($progDir, $progArgs)
+    $prog = [ProgramExecutor]::new($progDir, $progArgs, $remoteArg, $globalPropFile)
     $progFile = $prog.FindProg()
+    $progJdk = [Jdks]::new($props, $cacheDir)
+    $progJdk.SetForProg($true)
+    $progJavaCmd = $progJdk.GetJavaCmd()
     if ($progFile -ne '') {
-      ExecProg -javaCmd $javaCmd -progFile $progFile -cmdLineArgs $progArgs
+      if ($progFile.EndsWith(".jar") -and -not (IsRunnableJar $progFile)) {
+        Exit-Error "$progFile has no Main-Class, so it cannot be run with -p. Use 'jeka -c -p ...' to rebuild it as a runnable jar."
+      }
+      ExecProg -javaCmd $progJavaCmd -progFile $progFile -progDir $progDir -cmdLineArgs $progArgs
       exit $LASTEXITCODE
     }
 
@@ -627,11 +1099,23 @@ function Main {
     if ($progFile -eq '') {
       Exit-Error "No program found to be executed in $progDir"
     }
-    ExecProg -javaCmd $javaCmd -progFile $progFile -cmdLineArgs $progArgs
+    ExecProg -javaCmd $progJavaCmd -progFile $progFile -progDir $progDir -cmdLineArgs $progArgs
     exit $LASTEXITCODE
 
   # Execute Jeke engine
   } else {
+
+      ## Check java version > 21
+      $theJavaVersion = ($jdks.getDeclaredJavaVersion())
+      if (-not [string]::IsNullOrEmpty($theJavaVersion)) {
+          try {
+              $ver = [int]($theJavaVersion.Split('.')[0].Split('-')[0])
+              if ($ver -lt 21) {
+                  Write-Warning "jeka.java.version is set to $theJavaVersion but 21 or greater is required since JeKa 0.11.56."
+              }
+          } catch { }
+      }
+
     ExecJekaEngine -javaCmd $javaCmd -baseDir $baseDir -cacheDir $cacheDir -props $props -cmdLineArgs $cmdLineArgs.args
     exit $LASTEXITCODE
   }
