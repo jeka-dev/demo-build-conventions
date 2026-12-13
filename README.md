@@ -74,7 +74,7 @@ Prerequisites: none. The `./jeka` script downloads the JeKa version and the JDK 
 
 ## Links
 
-- [Declaring the KBeans of a plugin](https://jeka-dev.github.io/jeka/reference/kbeans/#declaring-the-kbeans-of-a-plugin)
-- [Official plugins](https://jeka-dev.github.io/jeka/reference/kbeans/#official-plugins)
+- [Declare the KBeans of a plugin](https://jeka-dev.github.io/jeka/how-to/write-kbean/#declare-the-kbeans-of-a-plugin)
+- [Official plugins](https://jeka-dev.github.io/jeka/reference/plugins/#official-plugins)
 - [Base KBean](https://jeka-dev.github.io/jeka/reference/kbeans-base/)
 - [Properties](https://jeka-dev.github.io/jeka/reference/properties/)
