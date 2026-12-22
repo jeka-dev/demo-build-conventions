@@ -7,7 +7,7 @@ import dev.jeka.core.api.testing.JkTestSelection;
 import dev.jeka.core.tool.*;
 import dev.jeka.core.tool.builtins.project.ProjectKBean;
 import dev.jeka.core.tool.builtins.tooling.docker.DockerKBean;
-import dev.jeka.plugins.nodejs.NodeJsKBean;
+import dev.jeka.plugins.nodejs.NodejsKBean;
 import dev.jeka.plugins.sonarqube.JkSonarqube;
 import dev.jeka.plugins.sonarqube.SonarqubeKBean;
 import dev.jeka.plugins.springboot.SpringbootKBean;
@@ -52,7 +52,7 @@ public class Convention extends KBean {
         Path jsBaseDir = runbase.getBaseDir().resolve(REACTJS_BASE_DIR);
         if (Files.exists(jsBaseDir)) {
             JkLog.verbose("JS project detected in %s.", REACTJS_BASE_DIR);
-            return NodeJsKBean.class;
+            return NodejsKBean.class;
         } else {
             JkLog.verbose("No JS project detected in %.", REACTJS_BASE_DIR);
             return null;
@@ -65,7 +65,7 @@ public class Convention extends KBean {
     }
 
     @JkPreInit
-    private static void preInit(NodeJsKBean nodeJsKBean) {
+    private static void preInit(NodejsKBean nodeJsKBean) {
         nodeJsKBean.appDir = REACTJS_BASE_DIR;
         nodeJsKBean.buildDir = "build";
         nodeJsKBean.buildCmd = "npx yarn install, npm run build";
@@ -105,8 +105,8 @@ public class Convention extends KBean {
     }
 
     private void runSonarqubeJs() {
-        if (find(NodeJsKBean.class).isPresent()) {
-            NodeJsKBean nodeJsKBean = find(NodeJsKBean.class).get();
+        if (find(NodejsKBean.class).isPresent()) {
+            NodejsKBean nodeJsKBean = find(NodejsKBean.class).get();
             JkProject project = load(ProjectKBean.class).project;
             SonarqubeKBean sonarqubeKBean = load(SonarqubeKBean.class);
             sonarqubeKBean.getSonarqube()
@@ -125,7 +125,7 @@ public class Convention extends KBean {
 
     private void execSelenideTests(String baseUrl) {
         JkProject project = load(ProjectKBean.class).project;
-        JkTestProcessor testProcessor = project.test.createDefaultProcessor().setForkingProcess(true);
+        JkTestProcessor testProcessor = project.test.createDefaultProcessor().setFork(true);
         testProcessor.getForkingProcess()
                 .setLogWithJekaDecorator(true)
                 .setLogCommand(true)
