@@ -61,7 +61,7 @@ Prerequisites: none. The `./jeka` script downloads the JeKa version and the JDK 
 
 ## How It Works
 
-- [`jeka.properties`](jeka.properties): builds the code of `jeka-src` with the `base` KBean, and versions it from Git
+- [`jeka.properties`](jeka.properties): builds the code of `jeka-src` with the `jekasrc` KBean, and versions it from Git
   tags.
 - [`jeka-src/META-INF/jeka-kbeans`](jeka-src/META-INF/jeka-kbeans): lists the KBeans of the jar. JeKa doesn't scan
   the jars of its classpath: a KBean not listed there is not found.
@@ -76,5 +76,5 @@ Prerequisites: none. The `./jeka` script downloads the JeKa version and the JDK 
 
 - [Declare the KBeans of a plugin](https://jeka-dev.github.io/jeka/how-to/write-kbean/#declare-the-kbeans-of-a-plugin)
 - [Official plugins](https://jeka-dev.github.io/jeka/reference/plugins/#official-plugins)
-- [Base KBean](https://jeka-dev.github.io/jeka/reference/kbeans-base/)
+- [jekasrc KBean](https://jeka-dev.github.io/jeka/reference/kbeans-jekasrc/)
 - [Properties](https://jeka-dev.github.io/jeka/reference/properties/)

@@ -3,3 +3,5 @@
 0.11.0-alpha.7.0  : 0.10.49
 # Versions without META-INF/jeka-kbeans: their KBean is not found from JeKa 0.11.77
 0.11.39-2         : 0.11.77
+# Uses KBeans renamed in JeKa 0.12.0
+0.11.80-1         : 0.12.0
